@@ -1,0 +1,12 @@
+import {createClient} from 'npm:@supabase/supabase-js@2.57.0';
+const cors={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'authorization, x-client-info, apikey, content-type','Access-Control-Allow-Methods':'POST, OPTIONS'};
+const reply=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{...cors,'Content-Type':'application/json'}});
+Deno.serve(async req=>{if(req.method==='OPTIONS')return new Response('ok',{headers:cors});if(req.method!=='POST')return reply({error:'Method not allowed'},405);try{
+const url=Deno.env.get('SUPABASE_URL')!, token=req.headers.get('Authorization');if(!token)return reply({error:'Unauthorized'},401);
+const client=createClient(url,Deno.env.get('SUPABASE_ANON_KEY')!,{global:{headers:{Authorization:token}},auth:{persistSession:false}});const {data:{user},error}=await client.auth.getUser();if(error||!user||user.app_metadata.role!=='super_admin')return reply({error:'Forbidden'},403);
+const b=await req.json(),email=String(b.owner_email??'').trim().toLowerCase();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return reply({error:'Invalid email'},400);
+const admin=createClient(url,Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,{auth:{persistSession:false}});const {data:org,error:oe}=await admin.from('organizations').select('id').eq('id',b.organization_id).single();if(oe||!org)return reply({error:'Business not found'},404);
+let owner;for(let page=1;page<=20;page++){const {data,error}=await admin.auth.admin.listUsers({page,perPage:1000});if(error)throw error;owner=data.users.find(u=>u.email?.toLowerCase()===email);if(owner||data.users.length<1000)break;}if(owner?.app_metadata.role==='super_admin')return reply({error:'Use a separate business owner account'},400);
+if(!owner){const {data,error}=await admin.auth.admin.inviteUserByEmail(email,{data:{full_name:String(b.owner_name??'')},redirectTo:b.redirect_to});if(error)throw error;owner=data.user;}if(!owner)throw Error('Owner unavailable');
+const {error:me}=await admin.from('organization_members').upsert({organization_id:org.id,user_id:owner.id,role:'owner',is_active:true,invited_by:user.id},{onConflict:'organization_id,user_id'});if(me)throw me;await admin.from('platform_audit_logs').insert({actor_user_id:user.id,action:'business.owner_assigned',target_type:'organization',target_id:org.id,metadata:{owner_user_id:owner.id}});return reply({success:true});
+}catch(e){console.error(e);return reply({error:'Owner assignment failed. Check function logs.'},500)}});

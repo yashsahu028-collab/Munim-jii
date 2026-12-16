@@ -1,0 +1,2 @@
+# Phase 3.7
+Copy existing .env.local. No new migration: uses existing RLS-protected views and tables. Run npm ci, npm run build, npm run dev. Open Overview as owner. Compare sales, collections, all-time outstanding, active inventory value and customer count with module records. Switch 7/30 days, refresh, test another tenant and disable modules. Dates use Asia/Kolkata. Sales include GST, not profit. Collections use payment dates. Reads are paginated client-side, not a single database snapshot; large businesses need server aggregation later. No new dependencies.

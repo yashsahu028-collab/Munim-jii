@@ -1,0 +1,4 @@
+# Payroll update
+Back up and apply migration 016 in staging after 015. Copy your existing .env.local into the extracted project. Run npm ci, npm run build, then npm run preview. Open Employee Management → Salary & Payroll.
+Test: mark 24 distinct dates present in a test month, save salary 26000 and 26 working days. Earned salary should be 24000. Record advance 5000; balance 19000. Record salary payment 19000; balance zero. Refresh, switch month, switch employee, verify tenant isolation and disabled module access. Check existing modules.
+Only present days count, capped at scheduled days. No paid leave, statutory deductions, finalization, advance carryover, accounting postings or actual money transfers. Payment entries are append-only; avoid duplicate entries. Estimates change when attendance or salary plan changes. Negative balances indicate excess paid. Not a statutory payroll system.

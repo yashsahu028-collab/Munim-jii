@@ -1,0 +1,2 @@
+# Supplier management
+Back up the existing database. Copy .env.local from Phase 3.8. Run only supabase/migrations/202612160005_suppliers.sql in SQL Editor. Run npm ci, npm run build, npm run dev. Enable Supplier Management for the test business. Test add, edit, search, filter, archive, restore, persistence, cross-tenant isolation, disabled module and suspended business denial. Credit limits are informational; purchase ledger and payables are not yet implemented. No hard delete.

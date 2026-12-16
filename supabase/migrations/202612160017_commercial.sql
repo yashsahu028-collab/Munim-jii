@@ -1,0 +1,46 @@
+begin;
+create table public.commercial_plans(code text primary key, name text not null, monthly_paise integer not null check(monthly_paise between 100 and 100000000), yearly_paise integer not null check(yearly_paise between 100 and 100000000), enabled boolean not null default true);
+insert into public.commercial_plans values ('starter','Starter',29900,299000,true),('business','Business',59900,599000,true),('premium','Premium',99900,999000,true);
+create table public.commercial_payments(id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id), plan_code text not null references public.commercial_plans(code), months integer not null check(months in (1,12)), amount_paise integer not null check(amount_paise>0), method text not null check(method in ('manual','razorpay')), reference text not null unique, paid_at timestamptz not null default now());
+create table public.commercial_orders(id uuid primary key default gen_random_uuid(), organization_id uuid not null references public.organizations(id), plan_code text not null references public.commercial_plans(code), months integer not null check(months in (1,12)), amount_paise integer not null check(amount_paise>0), gateway_order text unique not null, created_at timestamptz not null default now());
+create function public.commercial_admin() returns boolean language sql stable security invoker set search_path='' as $$select auth.uid() is not null and coalesce(auth.jwt()->>'is_anonymous','false')='false' and coalesce(auth.jwt()->'app_metadata'->>'role','')='super_admin'$$;
+create function public.commercial_member(p_org uuid) returns boolean language sql stable security invoker set search_path='' as $$select auth.uid() is not null and coalesce(auth.jwt()->>'is_anonymous','false')='false' and exists(select 1 from public.organization_members where organization_id=p_org and user_id=auth.uid() and is_active and role in ('owner','admin'))$$;
+alter table public.commercial_plans enable row level security;
+alter table public.commercial_payments enable row level security;
+alter table public.commercial_orders enable row level security;
+revoke all on public.commercial_plans,public.commercial_payments,public.commercial_orders from public,anon,authenticated;
+grant select on public.commercial_plans,public.commercial_payments to authenticated;
+grant insert,update on public.commercial_plans to authenticated;
+grant select,insert,update on public.commercial_plans,public.commercial_orders,public.commercial_payments to service_role;
+create policy plans_read on public.commercial_plans for select to authenticated using(enabled or public.commercial_admin());
+create policy plans_insert on public.commercial_plans for insert to authenticated with check(public.commercial_admin());
+create policy plans_update on public.commercial_plans for update to authenticated using(public.commercial_admin()) with check(public.commercial_admin());
+create policy payments_read on public.commercial_payments for select to authenticated using(public.commercial_admin() or public.commercial_member(organization_id));
+-- Explicit transition: existing active tenants get a 14-day grace period only if no end date was recorded.
+update public.organizations set subscription_status='trial',trial_ends_at=now()+interval '14 days' where status='active' and subscription_ends_at is null and trial_ends_at is null;
+create function public.commercial_active(p_org uuid) returns boolean language sql stable security invoker set search_path='' as $$select exists(select 1 from public.organizations o where o.id=p_org and o.status in ('active','trial') and ((o.subscription_status='paid' and o.subscription_ends_at>now()) or (o.subscription_status='trial' and o.trial_ends_at>now())))$$;
+create or replace function public.has_org_module(p_organization_id uuid,p_module_key text) returns boolean language sql stable security invoker set search_path=public as $$select auth.uid() is not null and coalesce(auth.jwt()->>'is_anonymous','false')='false' and public.commercial_active(p_organization_id) and exists(select 1 from public.organization_members m join public.organization_module_permissions mp on mp.organization_id=m.organization_id where m.organization_id=p_organization_id and m.user_id=auth.uid() and m.is_active and mp.module_key=p_module_key and mp.is_enabled)$$;
+-- Protect subscription fields even where legacy tenant profile update policy allows row updates.
+create function public.protect_commercial_fields() returns trigger language plpgsql security invoker set search_path='' as $$begin if current_user in ('authenticated','anon') and not public.commercial_admin() and (new.status,new.subscription_status,new.plan_code,new.trial_ends_at,new.subscription_ends_at) is distinct from (old.status,old.subscription_status,old.plan_code,old.trial_ends_at,old.subscription_ends_at) then raise exception 'Platform-managed subscription'; end if; return new; end$$;
+create trigger protect_commercial_fields before update on public.organizations for each row execute function public.protect_commercial_fields();
+create schema commercial_private;
+revoke all on schema commercial_private from public,anon,authenticated;
+grant usage on schema commercial_private to authenticated,service_role;
+create function commercial_private.apply_payment(p_org uuid,p_plan text,p_months integer,p_amount integer,p_method text,p_reference text) returns void language plpgsql security definer set search_path='' as $$declare o public.organizations%rowtype; prior public.commercial_payments%rowtype; begin
+if not coalesce((public.commercial_admin() or (auth.jwt()->>'role'='service_role' and p_method='razorpay')),false) then raise exception 'Denied'; end if;
+if p_method='manual' and not public.commercial_admin() then raise exception 'Denied'; end if;
+if p_method='razorpay' and coalesce(auth.jwt()->>'role','')<>'service_role' then raise exception 'Denied'; end if;
+if p_reference is null or length(trim(p_reference)) not between 1 and 200 then raise exception 'Reference required'; end if;
+select * into strict o from public.organizations where id=p_org for update;
+select * into prior from public.commercial_payments where reference=p_reference;
+if found then if (prior.organization_id,prior.plan_code,prior.months,prior.amount_paise,prior.method) is distinct from (p_org,p_plan,p_months,p_amount,p_method) then raise exception 'Reference conflict'; end if; return; end if;
+if o.status='suspended' then raise exception 'Suspended business'; end if;
+insert into public.commercial_payments(organization_id,plan_code,months,amount_paise,method,reference) values(p_org,p_plan,p_months,p_amount,p_method,p_reference);
+update public.organizations set plan_code=p_plan,subscription_status='paid',status='active',subscription_ends_at=greatest(now(),coalesce(o.subscription_ends_at,now()))+make_interval(months=>p_months) where id=p_org;
+end$$;
+revoke all on function commercial_private.apply_payment(uuid,text,integer,integer,text,text) from public,anon;
+grant execute on function commercial_private.apply_payment(uuid,text,integer,integer,text,text) to authenticated,service_role;
+create function public.commercial_record_payment(p_org uuid,p_plan text,p_months integer,p_amount integer,p_method text,p_reference text) returns void language sql security invoker set search_path='' as $$select commercial_private.apply_payment(p_org,p_plan,p_months,p_amount,p_method,p_reference)$$;
+revoke all on function public.commercial_record_payment(uuid,text,integer,integer,text,text) from public,anon;
+grant execute on function public.commercial_record_payment(uuid,text,integer,integer,text,text) to authenticated,service_role;
+commit;

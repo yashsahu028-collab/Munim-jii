@@ -1,0 +1,43 @@
+begin;
+create function public.can_purchase(p_org uuid) returns boolean language sql stable security invoker set search_path='' as $$ select public.can_manage_suppliers(p_org) and public.can_manage_inventory(p_org) and public.has_org_module(p_org,'purchase_management') $$;
+revoke all on function public.can_purchase(uuid) from public,anon;
+grant execute on function public.can_purchase(uuid) to authenticated;
+create table public.purchase_invoices(id uuid primary key, organization_id uuid not null references public.organizations(id), supplier_id uuid not null, supplier_snapshot jsonb not null, supplier_reference text not null, invoice_date date not null, tax_mode text not null check(tax_mode in ('none','intra','inter')), items jsonb not null, request_items jsonb not null, subtotal numeric(16,2) not null, cgst numeric(16,2) not null, sgst numeric(16,2) not null, igst numeric(16,2) not null, total numeric(16,2) not null, created_at timestamptz not null default now(), unique(organization_id,id), unique(organization_id,supplier_id,supplier_reference), foreign key(organization_id,supplier_id) references public.suppliers(organization_id,id));
+create index on public.purchase_invoices(organization_id,created_at desc);
+alter table public.purchase_invoices enable row level security;
+revoke all on public.purchase_invoices from public,anon,authenticated;
+grant select on public.purchase_invoices to authenticated;
+create policy purchase_read on public.purchase_invoices for select to authenticated using(public.can_purchase(organization_id));
+create schema if not exists purchase_private;
+revoke all on schema purchase_private from public,anon;
+grant usage on schema purchase_private to authenticated;
+create function purchase_private.create_purchase(p_org uuid,p_request uuid,p_supplier uuid,p_reference text,p_date date,p_mode text,p_items jsonb) returns uuid language plpgsql security definer set search_path='' as $$
+declare s record; p record; old public.purchase_invoices%rowtype; x jsonb; lines jsonb:='[]'; q numeric; cost numeric; rate numeric; gross numeric; tax numeric; a numeric:=0; cg numeric:=0; sg numeric:=0; ig numeric:=0;
+begin
+ if auth.uid() is null or public.can_purchase(p_org) is not true then raise exception 'Purchase access denied'; end if;
+ if p_request is null or p_supplier is null or p_reference is null or length(trim(p_reference)) not between 1 and 100 or p_date is null or p_date>(now() at time zone 'Asia/Kolkata')::date or p_mode is null or p_mode not in ('none','intra','inter') or jsonb_typeof(p_items) is distinct from 'array' then raise exception 'Invalid purchase'; end if;
+ if jsonb_array_length(p_items) not between 1 and 100 then raise exception 'Invalid items'; end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_org::text,0));
+ select * into old from public.purchase_invoices where id=p_request and organization_id=p_org;
+ if found then if old.supplier_id=p_supplier and old.supplier_reference=trim(p_reference) and old.invoice_date=p_date and old.tax_mode=p_mode and old.request_items=p_items then return old.id; end if; raise exception 'Request ID already used for different purchase'; end if;
+ select * into s from public.suppliers where organization_id=p_org and id=p_supplier and not archived for share;
+ if not found then raise exception 'Supplier unavailable'; end if;
+ if p_mode<>'none' and (s.gstin='' or not exists(select 1 from public.organizations where id=p_org and gstin ~ '^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][A-Z0-9]Z[A-Z0-9]$')) then raise exception 'Configure supplier and business GSTIN first'; end if;
+ for x in select value from jsonb_array_elements(p_items) order by value->>'product_id' loop
+ q:=(x->>'quantity')::numeric; cost:=(x->>'cost')::numeric;
+ if q is null or cost is null or q::text in ('NaN','Infinity','-Infinity') or cost::text in ('NaN','Infinity','-Infinity') or q<=0 or q>1000000 or q<>round(q,3) or cost<0 or cost>100000000 or cost<>round(cost,2) then raise exception 'Invalid quantity or cost'; end if;
+ select * into p from public.inventory_products where organization_id=p_org and id=(x->>'product_id')::uuid and not archived for update;
+ if not found then raise exception 'Product unavailable'; end if;
+ rate:=case when p_mode='none' then 0 else p.gst_rate end; gross:=round(q*cost,2); tax:=round(gross*rate/100,2); a:=a+gross;
+ if p_mode='intra' then cg:=cg+round(tax/2,2); sg:=sg+tax-round(tax/2,2); elsif p_mode='inter' then ig:=ig+tax; end if;
+ insert into public.inventory_movements(organization_id,product_id,quantity,note,created_by) values(p_org,p.id,q,'Purchase '||p_request::text,auth.uid());
+ lines:=lines||jsonb_build_array(jsonb_build_object('product_id',p.id,'name',p.name,'sku',p.sku,'hsn',p.hsn,'quantity',q,'cost',cost,'gst_rate',rate,'tax',tax,'total',gross+tax));
+ end loop;
+ insert into public.purchase_invoices values(p_request,p_org,p_supplier,jsonb_build_object('name',s.name,'gstin',s.gstin,'address',s.address),trim(p_reference),p_date,p_mode,lines,p_items,a,cg,sg,ig,a+cg+sg+ig,now()); return p_request;
+end; $$;
+revoke all on function purchase_private.create_purchase(uuid,uuid,uuid,text,date,text,jsonb) from public,anon;
+grant execute on function purchase_private.create_purchase(uuid,uuid,uuid,text,date,text,jsonb) to authenticated;
+create function public.create_purchase_invoice(p_org uuid,p_request uuid,p_supplier uuid,p_reference text,p_date date,p_mode text,p_items jsonb) returns uuid language sql security invoker set search_path='' as $$ select purchase_private.create_purchase(p_org,p_request,p_supplier,p_reference,p_date,p_mode,p_items) $$;
+revoke all on function public.create_purchase_invoice(uuid,uuid,uuid,text,date,text,jsonb) from public,anon;
+grant execute on function public.create_purchase_invoice(uuid,uuid,uuid,text,date,text,jsonb) to authenticated;
+commit;

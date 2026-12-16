@@ -1,0 +1,2 @@
+# Phase 3.3
+Back up the existing project and database. Copy .env.local from Phase 3.2. Run only supabase/migrations/202612160001_customers.sql in the existing Supabase SQL editor, then npm ci, npm run build, npm run dev. Test create/edit/view/archive/restore and refresh persistence. Verify Gupta Traders cannot see Sharma Hardware customers and disabling Customer Management blocks direct access. Credit limit is stored only; invoices, payments and balances are deferred. No live migration or runtime test performed here.
